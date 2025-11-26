@@ -10,6 +10,8 @@ Creation Date:   24-Aug-2023
 Input Parameters:       
     
 Revision History :-
+26-Nov-2025      : Modified to support both 10-digit and 16-digit member IDs.
+                 Added normalization logic and per-record error handling.
 
 **************************************************************************************
 """
@@ -48,7 +50,22 @@ REGION = os.getenv(
 )
 s3 = boto3.client('s3', REGION)
 
+# ******************* NEW FUNCTION ******************* #
+def to_full_member_id(raw_id, prefix):
+    """
+    Normalizes a raw member ID to the full 16-digit format.
+    - If 16 digits, returns as-is.
+    - If 10 digits, prepends the configured prefix.
+    - Otherwise, raises a ValueError.
+    """
+    if len(raw_id) == 16:
+        return raw_id
+    elif len(raw_id) == 10:
+        return prefix + raw_id
+    else:
+        raise ValueError(f"Invalid member ID length: {len(raw_id)}. Must be 10 or 16 characters.")
 
+# ******************* MODIFIED FUNCTION ******************* #
 def add_record(oracle_conn, input_file):
     global point_records
     try:
@@ -57,15 +74,29 @@ def add_record(oracle_conn, input_file):
         logger.error(f"Error processing file : {str(e)}")
         raise
 
-
+# ******************* MODIFIED FUNCTION ******************* #
 def process_transactions(oracle_conn, input_file):
+    # Retrieve the prefix for 10-digit member IDs from the database lookup.
+    member_id_prefix = g_batch_utilities.get_lookup_value(oracle_conn, 'GC_M_AVIS_IMPORT', 'PROGRAM', 'MEMBER_ID_PREFIX')
+    logger.info(f"Using Member ID prefix for 10-digit IDs: {member_id_prefix}")
     dom_reg_points          = g_batch_utilities.get_lookup_value(oracle_conn, 'GC_M_AVIS_IMPORT', 'PROGRAM', 'DOM_REGULAR_POINTS')
     dom_bonus_points        = g_batch_utilities.get_lookup_value(oracle_conn, 'GC_M_AVIS_IMPORT', 'PROGRAM', 'DOM_BONUS_POINTS')
     dom_new_bonus_points    = g_batch_utilities.get_lookup_value(oracle_conn, 'GC_M_AVIS_IMPORT', 'PROGRAM', 'DOM_NEW_BONUS_POINTS')
     insert_index = 0
-    for line in input_file:
-        if line.startswith('D'):
-            member_id       = line[1:17].strip()
+    # Use enumerate to track line number for improved logging
+    for line_num, line in enumerate(input_file, 1):
+        if not line.startswith('D'):
+            continue
+        
+        raw_member_id = '' # Initialize in case of error before assignment
+        try:
+            # Step 1: Read the 1-17 region and strip it
+            raw_member_id = line[1:17].strip()
+            
+            # Step 2: Normalize the ID using the new function
+            normalized_member_id = to_full_member_id(raw_member_id, member_id_prefix)
+
+            # --- Rest of the line parsing ---
             last_name       = line[17:47].strip()
             first_name      = line[47:48].strip()
             checkin_date   = datetime.datetime.strptime(line[48:54].strip(), '%y%m%d')
@@ -81,10 +112,30 @@ def process_transactions(oracle_conn, input_file):
             else:
                 bonus_points = 0
             transaction_date = g_batch_utilities.getDateTimeNow().date()
-            point_record = {"member_id":member_id, "last_name":last_name, "first_name": first_name, "check_out_date": checkout_date, "check_in_date": checkin_date, "entry_user" : db_user_login, "source_type" : "Partner",
+            
+            # Use the normalized member ID in the record
+            point_record = {"member_id": normalized_member_id, "last_name":last_name, "first_name": first_name, "check_out_date": checkout_date, "check_in_date": checkin_date, "entry_user" : db_user_login, "source_type" : "Partner",
                             "vendor_reference": vendor_reference, "regular_points": regular_points, "bonus_points": bonus_points, "number_of_nights": number_of_nights, "source_code": "#AVIS", "transaction_date": transaction_date}
+            
             insert_index += 1
             g_point_utilities.process_point_record(oracle_conn, point_record, job_jrnl_id, JOB_CODE, insert_index+1)
+
+        except Exception as e:
+            # NEW: If normalization or any other step fails for a single record, log it in detail and skip.
+            logger.error(
+                (
+                    (
+                        (
+                            f'==============SKIPPING RECORD==============\n'
+                            + f'Error processing line {line_num}. Raw Member ID was "{raw_member_id}".\n'
+                            + f'Exception raised was {e}\n'
+                            + f'Traceback is \n******\n {traceback.format_exc()}\n'
+                        )
+                        + '====================================='
+                    )
+                )
+            )
+            continue # Move to the next line in the file
     
 try:
     db_user = dataservices_utils.get_substitution_value(os.environ.get('DbUser', 'gc_misbt'))
